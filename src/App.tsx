@@ -201,6 +201,121 @@ function cardStats(list: Card[]) {
 }
 
 
+
+type ImportTopicDraft = {
+  id: string;
+  name: string;
+  parentId: string | null;
+};
+
+function normalizeCatalogName(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function cleanCatalogLine(raw: string): string {
+  let line = raw
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/)?[^)]+\)/gi, "$1")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/www\.\S+/gi, " ")
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .trim();
+
+  // Remove contagens comuns copiadas junto aos assuntos do TEC.
+  line = line
+    .replace(/\s*[-–—|]?\s*\(?\d[\d.,]*\s*(?:quest(?:ão|ões)|questoes|questões)\)?\s*$/i, "")
+    .replace(/\s*\(\s*\d+\s*\)\s*$/, "")
+    .replace(/\s+\d+\s+quest(?:ão|ões)\s*$/i, "")
+    .trim();
+
+  return line;
+}
+
+function parseTopicCatalog(
+  raw: string,
+  fallbackSubjectName: string
+): { subjectName: string; topics: ImportTopicDraft[] } {
+  const sourceLines = raw.split(/\r?\n/);
+  const meaningful = sourceLines
+    .map((original, index) => ({ original, index, clean: cleanCatalogLine(original) }))
+    .filter(item => {
+      const value = item.clean
+        .replace(/^[\s•●▪◦\-–—*›]+/, "")
+        .replace(/^(?:assuntos?|conte[uú]do program[aá]tico|programa|edital)\s*:?\s*$/i, "");
+      return !!value && /[A-Za-zÀ-ÿ]/.test(value);
+    });
+
+  let subjectName = fallbackSubjectName.trim();
+  if (meaningful.length >= 2) {
+    const first = meaningful[0];
+    const second = meaningful[1];
+    const firstText = first.clean.replace(/^[\s•●▪◦\-–—*›]+/, "").trim();
+    const secondHasNumber = /^\s*\d+(?:\.\d+)*\s*[.)\-–—:]?\s+\S/.test(second.original);
+    const firstHasNumber = /^\s*\d+(?:\.\d+)*\s*[.)\-–—:]?\s+\S/.test(first.original);
+    if (!subjectName && !firstHasNumber && secondHasNumber && firstText.length <= 70) {
+      subjectName = firstText;
+      meaningful.shift();
+    } else if (
+      subjectName && !firstHasNumber &&
+      normalizeCatalogName(firstText) === normalizeCatalogName(subjectName)
+    ) {
+      meaningful.shift();
+    }
+  }
+
+  const result: ImportTopicDraft[] = [];
+  const stack: Array<{ id: string; level: number }> = [];
+  let previousIndentLevel = 0;
+
+  meaningful.forEach((item, index) => {
+    let line = item.clean;
+    const original = item.original;
+    const numberMatch = original.match(/^\s*(\d+(?:\.\d+)*)\s*[.)\-–—:]?\s*(.*)$/);
+    let level = 0;
+    let name = line;
+
+    if (numberMatch) {
+      const code = numberMatch[1];
+      level = Math.max(0, code.split(".").length - 1);
+      name = cleanCatalogLine(numberMatch[2] || line.replace(numberMatch[0], ""));
+    } else {
+      const leading = (original.match(/^\s*/) || [""])[0].length;
+      const bulletMatch = original.match(/^\s*[•●▪◦›\-–—*]+\s*/);
+      if (leading >= 8) level = Math.min(5, Math.floor(leading / 4));
+      else if (bulletMatch && index > 0) level = previousIndentLevel + 1;
+      else level = 0;
+      name = line.replace(/^\s*[•●▪◦›\-–—*]+\s*/, "").trim();
+    }
+
+    name = name
+      .replace(/^[|:;,.]+/, "")
+      .replace(/[|:;]+$/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!name || !/[A-Za-zÀ-ÿ]/.test(name)) return;
+    if (/^(?:mat[eé]ria|disciplina|assunto|assuntos|subassuntos?)\s*:?\s*$/i.test(name)) return;
+
+    // A hierarquia não pode saltar níveis: um item sem pai válido vira raiz.
+    level = Math.min(level, stack.length);
+    const parent = level > 0 ? stack[level - 1] : undefined;
+    const id = `import-${result.length}`;
+
+    result.push({ id, name, parentId: parent?.id ?? null });
+    stack[level] = { id, level };
+    stack.length = level + 1;
+    previousIndentLevel = level;
+  });
+
+  return { subjectName, topics: result };
+}
+
 export default function App() {
   const [session, setSession] = useState<any>(null);
   const [email, setEmail] = useState("");
@@ -266,6 +381,13 @@ const [savedQuestionId, setSavedQuestionId] = useState<string | null>(null);
 const [fcNode, setFcNode] = useState<{ kind: "subject" | "topic"; id: string } | null>(null);
 const [fcSearch, setFcSearch] = useState("");
 const [fcMenuOpen, setFcMenuOpen] = useState(false);
+
+const [fcImportOpen, setFcImportOpen] = useState(false);
+const [fcImportSubjectName, setFcImportSubjectName] = useState("");
+const [fcImportText, setFcImportText] = useState("");
+const [fcImportDraft, setFcImportDraft] = useState<ImportTopicDraft[]>([]);
+const [fcImportBusy, setFcImportBusy] = useState(false);
+
 const [fcOpenSubject, setFcOpenSubject] = useState<string | null>(null);
 const [fcOpenNodes, setFcOpenNodes] = useState<Set<string>>(new Set());
 const [fcFilter, setFcFilter] = useState<"all" | "due" | "mastered">("all");
@@ -1437,6 +1559,156 @@ async function approveTheoryProposal() {
     });
   }
 
+
+  function prepareFlashcardCatalogImport() {
+    const parsed = parseTopicCatalog(fcImportText, fcImportSubjectName);
+    if (!fcImportSubjectName.trim() && parsed.subjectName) {
+      setFcImportSubjectName(parsed.subjectName);
+    }
+    if (!parsed.topics.length) {
+      setMessage("Não consegui identificar assuntos no texto. Confira a formatação ou cole a lista numerada do TEC.");
+      return;
+    }
+    setFcImportDraft(parsed.topics);
+    setMessage(`${parsed.topics.length} itens identificados. Revise os nomes e a hierarquia antes de cadastrar.`);
+  }
+
+  function updateImportTopic(id: string, changes: Partial<ImportTopicDraft>) {
+    setFcImportDraft(previous =>
+      previous.map(item => item.id === id ? { ...item, ...changes } : item)
+    );
+  }
+
+  function removeImportTopic(id: string) {
+    setFcImportDraft(previous => {
+      const removed = new Set<string>([id]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        previous.forEach(item => {
+          if (item.parentId && removed.has(item.parentId) && !removed.has(item.id)) {
+            removed.add(item.id);
+            changed = true;
+          }
+        });
+      }
+      return previous.filter(item => !removed.has(item.id));
+    });
+  }
+
+  async function confirmFlashcardCatalogImport() {
+    if (!supabase || !session?.user) return;
+    const subjectName = fcImportSubjectName.trim();
+    if (!subjectName) {
+      setMessage("Informe o nome da matéria antes de cadastrar.");
+      return;
+    }
+    if (!fcImportDraft.length) {
+      setMessage("Organize o texto e confira a prévia antes de cadastrar.");
+      return;
+    }
+
+    setFcImportBusy(true);
+    setMessage("");
+
+    let insertedTopics = 0;
+    let reusedTopics = 0;
+    let createdSubject = false;
+
+    try {
+      const normalizedSubject = normalizeCatalogName(subjectName);
+      let subject = subjects.find(s => normalizeCatalogName(s.name) === normalizedSubject);
+
+      if (!subject) {
+        const { data, error } = await supabase
+          .from("subjects")
+          .insert({
+            user_id: session.user.id,
+            name: subjectName,
+            position: subjects.length
+          })
+          .select("*")
+          .single();
+
+        if (error) throw error;
+        subject = data as Subject;
+        createdSubject = true;
+      }
+
+      const idMap = new Map<string, string>();
+      const pending = [...fcImportDraft];
+      const insertedRows: any[] = [];
+      const existingTopics = topics.filter(t => t.subject_id === subject!.id);
+
+      for (const item of pending) {
+        const parentId = item.parentId ? idMap.get(item.parentId) ?? null : null;
+        if (item.parentId && !parentId) {
+          throw new Error(`Não foi possível localizar o assunto pai de "${item.name}".`);
+        }
+
+        const duplicate = existingTopics.find(t =>
+          t.parent_topic_id === parentId &&
+          normalizeCatalogName(t.name) === normalizeCatalogName(item.name)
+        ) || insertedRows.find(t =>
+          t.parent_topic_id === parentId &&
+          normalizeCatalogName(t.name) === normalizeCatalogName(item.name)
+        );
+
+        if (duplicate) {
+          idMap.set(item.id, duplicate.id);
+          reusedTopics++;
+          continue;
+        }
+
+        const siblingCount =
+          existingTopics.filter(t => t.parent_topic_id === parentId).length +
+          insertedRows.filter(t => t.parent_topic_id === parentId).length;
+
+        const { data, error } = await supabase
+          .from("topics")
+          .insert({
+            user_id: session.user.id,
+            subject_id: subject.id,
+            parent_topic_id: parentId,
+            name: item.name.trim(),
+            position: siblingCount,
+            code: null,
+            study_status: "not_started",
+            progress: 0,
+            updated_at: new Date().toISOString()
+          })
+          .select("*")
+          .single();
+
+        if (error) throw error;
+        idMap.set(item.id, data.id);
+        insertedRows.push(data);
+        insertedTopics++;
+      }
+
+      setFcImportOpen(false);
+      setFcImportText("");
+      setFcImportDraft([]);
+      setFcImportSubjectName("");
+      setFcNode({ kind: "subject", id: subject.id });
+      setFcOpenSubject(subject.id);
+      await refresh();
+
+      setMessage(
+        `${createdSubject ? "Matéria criada" : "Matéria existente reutilizada"}. ` +
+        `${insertedTopics} assunto(s)/subassunto(s) cadastrado(s) e ${reusedTopics} duplicado(s) reaproveitado(s).`
+      );
+    } catch (error: any) {
+      await refresh();
+      setMessage(
+        `A importação foi interrompida: ${error?.message || "erro desconhecido"}. ` +
+        `${insertedTopics} tópico(s) já foram cadastrados; nenhum dado existente foi excluído.`
+      );
+    } finally {
+      setFcImportBusy(false);
+    }
+  }
+
   if (!isSupabaseConfigured) {
     return (
       <main className="setup">
@@ -2508,6 +2780,19 @@ async function approveTheoryProposal() {
               )}
 
               <aside className={`cad-menu${fcMenuOpen ? " is-open" : ""}`}>
+                <div style={{ padding: "14px 14px 0" }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    style={{ width: "100%", justifyContent: "center" }}
+                    onClick={() => {
+                      setFcImportOpen(true);
+                      setFcMenuOpen(false);
+                    }}
+                  >
+                    <Plus aria-hidden="true" /> Importar matéria do TEC/edital
+                  </button>
+                </div>
                 <div className="cad-search">
                   <Search aria-hidden="true" />
                   <input
@@ -2600,6 +2885,170 @@ async function approveTheoryProposal() {
                   })}
                 </div>
               </aside>
+
+              {fcImportOpen && (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="fc-import-title"
+                  style={{
+                    position: "fixed",
+                    inset: 0,
+                    zIndex: 1000,
+                    background: "rgba(0,0,0,.68)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    padding: 16
+                  }}
+                >
+                  <div
+                    style={{
+                      width: "min(900px, 100%)",
+                      maxHeight: "90vh",
+                      overflowY: "auto",
+                      background: "var(--panel, #172033)",
+                      color: "var(--text, #f4f6fb)",
+                      border: "1px solid var(--border, rgba(255,255,255,.14))",
+                      borderRadius: 16,
+                      padding: 22,
+                      boxShadow: "0 24px 80px rgba(0,0,0,.4)"
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                      <div>
+                        <h2 id="fc-import-title" style={{ margin: 0 }}>Importar matéria e assuntos</h2>
+                        <p className="muted" style={{ margin: "6px 0 0" }}>
+                          Cole a lista do TEC ou do edital. Os links e as contagens de questões serão ignorados.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="secondary icon"
+                        aria-label="Fechar importação"
+                        onClick={() => setFcImportOpen(false)}
+                      >
+                        <X aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12, marginTop: 18 }}>
+                      <label>
+                        Nome da matéria
+                        <input
+                          value={fcImportSubjectName}
+                          onChange={e => setFcImportSubjectName(e.target.value)}
+                          placeholder="Ex.: Matemática"
+                        />
+                      </label>
+
+                      <label>
+                        Conteúdo copiado do TEC/edital
+                        <textarea
+                          value={fcImportText}
+                          onChange={e => {
+                            setFcImportText(e.target.value);
+                            setFcImportDraft([]);
+                          }}
+                          rows={9}
+                          placeholder={"Exemplo:\n1. Conjuntos\n1.1. Noções básicas\n1.2. Operações\n2. Números\n2.1. Números naturais"}
+                        />
+                      </label>
+
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                        <span className="muted">{fcImportText.length.toLocaleString("pt-BR")} caracteres</span>
+                        <button type="button" onClick={prepareFlashcardCatalogImport} disabled={!fcImportText.trim()}>
+                          <ListTree aria-hidden="true" /> Organizar e visualizar
+                        </button>
+                      </div>
+                    </div>
+
+                    {fcImportDraft.length > 0 && (
+                      <div style={{ marginTop: 20 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "baseline" }}>
+                          <h3 style={{ margin: 0 }}>Prévia editável</h3>
+                          <span className="muted">{fcImportDraft.length} itens identificados</span>
+                        </div>
+                        <p className="muted" style={{ marginTop: 6 }}>
+                          Ajuste os nomes ou escolha outro assunto pai. Itens removidos também terão seus descendentes removidos da prévia.
+                        </p>
+
+                        <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+                          {fcImportDraft.map((item, index) => {
+                            const possibleParents = fcImportDraft.slice(0, index);
+                            return (
+                              <div
+                                key={item.id}
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "minmax(160px, 1.4fr) minmax(150px, 1fr) auto",
+                                  gap: 8,
+                                  alignItems: "center",
+                                  padding: 9,
+                                  border: "1px solid var(--border, rgba(255,255,255,.12))",
+                                  borderRadius: 10,
+                                  marginLeft: Math.min(
+                                    24,
+                                    item.parentId ? 10 : 0
+                                  )
+                                }}
+                              >
+                                <input
+                                  aria-label={`Nome do item ${index + 1}`}
+                                  value={item.name}
+                                  onChange={e => updateImportTopic(item.id, { name: e.target.value })}
+                                />
+                                <select
+                                  aria-label={`Assunto pai de ${item.name}`}
+                                  value={item.parentId ?? ""}
+                                  onChange={e => updateImportTopic(item.id, { parentId: e.target.value || null })}
+                                >
+                                  <option value="">Assunto principal</option>
+                                  {possibleParents.map(parent => (
+                                    <option key={parent.id} value={parent.id}>
+                                      {parent.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  className="secondary icon"
+                                  aria-label={`Remover ${item.name} e seus subassuntos`}
+                                  title="Remover item e seus subassuntos"
+                                  onClick={() => removeImportTopic(item.id)}
+                                >
+                                  <Trash2 aria-hidden="true" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, flexWrap: "wrap", marginTop: 18 }}>
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() => {
+                              setFcImportDraft([]);
+                              setFcImportText("");
+                            }}
+                            disabled={fcImportBusy}
+                          >
+                            Limpar prévia
+                          </button>
+                          <button
+                            type="button"
+                            onClick={confirmFlashcardCatalogImport}
+                            disabled={fcImportBusy || !fcImportSubjectName.trim() || !fcImportDraft.length || fcImportDraft.some(item => !item.name.trim())}
+                          >
+                            {fcImportBusy ? "Cadastrando..." : `Confirmar cadastro (${fcImportDraft.length})`}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="cad-main">
                 <div className="cad-mobilebar">
